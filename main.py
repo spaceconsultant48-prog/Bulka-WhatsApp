@@ -71,6 +71,8 @@ def db():
             c.execute("ALTER TABLE chat_messages ADD COLUMN admin_read INTEGER NOT NULL DEFAULT 0")
             c.execute("UPDATE chat_messages SET admin_read=COALESCE(is_read,0)")
         c.execute("CREATE TABLE IF NOT EXISTS internal_notes(id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, phone TEXT NOT NULL, note TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+        c.execute("ALTER TABLE internal_notes ADD COLUMN IF NOT EXISTS author TEXT DEFAULT ''")
+        c.execute("ALTER TABLE internal_notes ADD COLUMN IF NOT EXISTS dt_note_id TEXT DEFAULT ''")
         c.execute("CREATE TABLE IF NOT EXISTS logs(id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, candidate_name TEXT, phone TEXT, kind TEXT, template_name TEXT, status TEXT, detail TEXT, provider_message_id TEXT DEFAULT '', status_updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
         c.execute("CREATE TABLE IF NOT EXISTS doubletick_webhook_events(id BIGSERIAL PRIMARY KEY, event_type TEXT DEFAULT '', provider_message_id TEXT DEFAULT '', recipient_phone TEXT DEFAULT '', provider_status TEXT DEFAULT '', normalized_status TEXT DEFAULT '', detail TEXT DEFAULT '', payload_json TEXT DEFAULT '', matched_log_id BIGINT, processing_result TEXT DEFAULT '', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
         log_cols={r['name'] for r in c.execute("SELECT column_name AS name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='logs'").fetchall()}
@@ -91,6 +93,9 @@ def db():
         c.execute("ALTER TABLE chat_messages ADD COLUMN admin_read INTEGER NOT NULL DEFAULT 0")
         c.execute("UPDATE chat_messages SET admin_read=COALESCE(is_read,0)")
     c.execute("CREATE TABLE IF NOT EXISTS internal_notes(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, phone TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+    note_cols={r['name'] for r in c.execute('PRAGMA table_info(internal_notes)').fetchall()}
+    if 'author' not in note_cols: c.execute("ALTER TABLE internal_notes ADD COLUMN author TEXT DEFAULT ''")
+    if 'dt_note_id' not in note_cols: c.execute("ALTER TABLE internal_notes ADD COLUMN dt_note_id TEXT DEFAULT ''")
     c.execute("CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, candidate_name TEXT, phone TEXT, kind TEXT, template_name TEXT, status TEXT, detail TEXT, provider_message_id TEXT DEFAULT '', status_updated_at TEXT DEFAULT CURRENT_TIMESTAMP, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     c.execute("CREATE TABLE IF NOT EXISTS doubletick_webhook_events(id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT DEFAULT '', provider_message_id TEXT DEFAULT '', recipient_phone TEXT DEFAULT '', provider_status TEXT DEFAULT '', normalized_status TEXT DEFAULT '', detail TEXT DEFAULT '', payload_json TEXT DEFAULT '', matched_log_id INTEGER, processing_result TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     existing_logs={r['name'] for r in c.execute('PRAGMA table_info(logs)').fetchall()}
@@ -388,7 +393,7 @@ def _norm_phone(raw):
 def _import_phone(c, key, waba, d, start, oldest, now, st, only_user=None):
     """Fetch one candidate's chat from DoubleTick and save customer messages not yet in the DB.
     Also attaches missing download links to rows saved earlier by the webhook."""
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
     owner=_lookup_owner(c,d[-10:])
     owner_uid=owner['user_id'] if owner else None
     if only_user and owner_uid!=only_user: return
@@ -406,7 +411,9 @@ def _import_phone(c, key, waba, d, start, oldest, now, st, only_user=None):
     items=data.get('messages') if isinstance(data,dict) else data
     for it in (items or []):
         if not isinstance(it,dict): continue
-        if str(it.get('messageOriginType') or '').upper()!='CUSTOMER': continue
+        origin=str(it.get('messageOriginType') or '').upper()
+        if origin not in ('CUSTOMER','USER'): continue
+        is_agent=(origin=='USER')
         mid=str(it.get('id') or '').strip()
         m=it.get('message') if isinstance(it.get('message'),dict) else {}
         doc=m.get('document') if isinstance(m.get('document'),dict) else {}
@@ -431,6 +438,19 @@ def _import_phone(c, key, waba, d, start, oldest, now, st, only_user=None):
         try: when=datetime.fromtimestamp(int(it.get('messageTime'))/1000,tz=timezone.utc)
         except Exception: when=now
         if when<oldest: continue   # would be removed by the retention cleanup anyway
+        if is_agent:
+            # Message typed by a team member inside the DoubleTick app. Skip what this dashboard sent itself.
+            if not mid or c.execute("SELECT 1 FROM chat_messages WHERE provider_message_id=? LIMIT 1",(mid,)).fetchone() or c.execute("SELECT 1 FROM logs WHERE provider_message_id=? LIMIT 1",(mid,)).fetchone():
+                st['skipped_existing']=st.get('skipped_existing',0)+1; continue
+            wl=when.strftime('%Y-%m-%d %H:%M:%S'); lo=(when-timedelta(minutes=10)).strftime('%Y-%m-%d %H:%M:%S'); hi=(when+timedelta(minutes=10)).strftime('%Y-%m-%d %H:%M:%S')
+            near=[r for r in c.execute("SELECT phone FROM logs WHERE created_at>=? AND created_at<=?",(lo,hi)).fetchall() if re.sub(r'\D','',str(r['phone'] or ''))[-10:]==d[-10:]]
+            if near or c.execute("SELECT 1 FROM chat_messages WHERE phone=? AND direction='OUT' AND content=? AND created_at>=? AND created_at<=? LIMIT 1",(d,text,lo,hi)).fetchone():
+                st['skipped_existing']=st.get('skipped_existing',0)+1; continue
+            sender=it.get('senderUser') if isinstance(it.get('senderUser'),dict) else {}
+            who=str(sender.get('name') or '').strip()
+            c.execute("INSERT INTO chat_messages(user_id,phone,candidate_name,direction,message_type,content,media_url,provider_message_id,created_at,is_read,admin_read) VALUES(?,?,?,?,?,?,?,?,?,1,1)",
+                      (owner_uid,d,str((owner['candidate_name'] if owner else '') or d)[:200],'OUT',mtype,((f'[DoubleTick · {who}] ' if who else '[DoubleTick] ')+text)[:5000],media,mid,wl))
+            st['agent_inserted']=st.get('agent_inserted',0)+1; continue
         same=c.execute("SELECT id,media_url FROM chat_messages WHERE provider_message_id=? LIMIT 1",(mid,)).fetchone() if mid else None
         if same:
             if media and not (same['media_url'] or ''):
@@ -513,7 +533,7 @@ def chats_backfill(days:int=15,max_phones:int=3000,u=Depends(current_user)):
 @app.get('/api/chats-backfill-status')
 def chats_backfill_status(u=Depends(current_user)):
     key=0 if u['role']=='admin' else u['id']
-    return dict(_backfill_states.setdefault(key,_new_backfill_state()))
+    return {**dict(_backfill_states.setdefault(key,_new_backfill_state())),'last_full_import':_auto_state.get('last_full') or 0}
 
 # ---- Automatic sync: keeps chats up to date without pressing Import ----
 _auto_user_locks={}
@@ -543,11 +563,12 @@ def run_auto_sync(limit=250, days=2, full=False, user_id=None):
         c=db()
         try:
             phones=[]; seen=set()
-            if not full:
+            if True:
+                lim=5000 if full else 500
                 if user_id is None:
-                    act=c.execute("SELECT DISTINCT phone FROM chat_messages WHERE direction='IN' AND created_at>=? LIMIT 500",(since,)).fetchall()
+                    act=c.execute("SELECT DISTINCT phone FROM chat_messages WHERE direction='IN' AND created_at>=? LIMIT ?",(since,lim)).fetchall()
                 else:
-                    act=c.execute("SELECT DISTINCT phone FROM chat_messages WHERE direction='IN' AND user_id=? AND created_at>=? LIMIT 500",(user_id,since)).fetchall()
+                    act=c.execute("SELECT DISTINCT phone FROM chat_messages WHERE direction='IN' AND user_id=? AND created_at>=? LIMIT ?",(user_id,since,lim)).fetchall()
                 for r in act:
                     d=_norm_phone(r['phone'])
                     if d and d not in seen: seen.add(d); phones.append(d)
@@ -594,6 +615,7 @@ def run_auto_sync(limit=250, days=2, full=False, user_id=None):
         if got_gate: _auto_gate.release()
         lock.release()
     st.pop('sample',None); _auto_state['last_summary']=st
+    if full: _auto_state['last_full']=time.time()
     return st
 
 @app.post('/api/chats/auto-sync')
@@ -607,19 +629,23 @@ def chats_auto_sync(u=Depends(current_user)):
     threading.Thread(target=run_auto_sync,kwargs={'limit':150,'user_id':uid},daemon=True).start()
     return {'ok':True,'started':True,'last':_auto_state.get('last_summary',{})}
 
+FULL_IMPORT_EVERY=3*3600   # full import of the retention window every 3 hours (07:00-23:00 IST)
+
 def _auto_import_loop():
     """Once: import the whole retention window. Then: every 15 minutes (07:00-23:00 IST) fetch recent replies."""
     from datetime import datetime, timedelta, timezone
     time.sleep(90)
+    def _full():
+        run_auto_sync(full=True)
+        c=db()
+        try: _kv_set(c,'auto_full_import_at',str(time.time()))
+        finally: c.close()
     try:
         c=db()
-        try: done=_kv_get(c,'auto_initial_import_done')
+        try: last=float(_kv_get(c,'auto_full_import_at') or 0)
         finally: c.close()
-        if not done:
-            run_auto_sync(full=True)
-            c=db()
-            try: _kv_set(c,'auto_initial_import_done',datetime.now(timezone.utc).isoformat())
-            finally: c.close()
+        _auto_state['last_full']=last
+        if time.time()-last>=FULL_IMPORT_EVERY: _full()
     except Exception:
         import logging
         logging.getLogger("uvicorn.error").exception("Initial chat import failed")
@@ -627,7 +653,9 @@ def _auto_import_loop():
         time.sleep(900)
         try:
             hour=(datetime.now(timezone.utc)+timedelta(hours=5,minutes=30)).hour
-            if 7<=hour<23: run_auto_sync(limit=300)
+            if 7<=hour<23:
+                if time.time()-float(_auto_state.get('last_full') or 0)>=FULL_IMPORT_EVERY: _full()
+                else: run_auto_sync(limit=300)
         except Exception: pass
 
 @app.on_event('startup')
@@ -1323,6 +1351,8 @@ async def doubletick_webhook(request: Request, x_webhook_secret: Optional[str] =
 
     if payload.get('object') == 'whatsapp_business_account' and isinstance(payload.get('entry'), list):
         return _handle_meta_raw_payload(payload, logger)
+    if str(payload.get('event') or '').strip().lower().replace('_','-') in ('note-created','note-updated','note-deleted'):
+        return _handle_note_webhook(payload)
 
     # Unwrap nested provider envelopes. DoubleTick integrations can deliver
     # the event directly or inside data/payload/body/eventData.
@@ -1823,6 +1853,58 @@ def mark_chat_read(phone:str,u=Depends(current_user)):
         c.commit(); return {'ok':True,'marked_read':True}
     finally: c.close()
 
+NOTE_MARK='[Dashboard · '
+
+def _push_note_to_doubletick(note_id,digits,note,username):
+    """Create the same internal note in DoubleTick (POST /notes) so it is visible in the DoubleTick app."""
+    try:
+        key,waba=_dt_ready()
+        if not key: return
+        to=digits if len(digits)>=11 else '91'+digits[-10:]
+        _dt_gate()
+        r=requests.post('https://public.doubletick.io/notes',headers={'Authorization':key,'Content-Type':'application/json','Accept':'application/json'},
+                        json={'note':f'{NOTE_MARK}{username}] {note}'[:3000],'to':to,'from':waba},timeout=30)
+        if r.status_code in (200,201):
+            try:
+                d=r.json(); nid=str((d.get('id') or (d.get('note') or {}).get('id') or (d.get('data') or {}).get('id') or '') if isinstance(d,dict) else '')
+            except Exception: nid=''
+            if nid:
+                c=db()
+                try: c.execute("UPDATE internal_notes SET dt_note_id=? WHERE id=?",(nid,note_id)); c.commit()
+                finally: c.close()
+        else:
+            import logging; logging.getLogger("uvicorn.error").warning("DoubleTick note push failed: HTTP %s %s",r.status_code,r.text[:200])
+    except Exception:
+        import logging; logging.getLogger("uvicorn.error").exception("DoubleTick note push failed")
+
+def _handle_note_webhook(payload):
+    """DoubleTick note-created / note-updated / note-deleted webhooks -> dashboard internal notes."""
+    ev=str(payload.get('event') or '').strip().lower().replace('_','-')
+    nid=str(payload.get('noteId') or payload.get('id') or '').strip()
+    phone=re.sub(r'\D','',str(payload.get('customerPhone') or payload.get('to') or ''))
+    note=str(payload.get('note') or '').strip()
+    agent=str(payload.get('createdByAgent') or payload.get('updatedByAgent') or payload.get('deletedByAgent') or '').strip()
+    c=db()
+    try:
+        if ev=='note-deleted':
+            if nid: c.execute("DELETE FROM internal_notes WHERE dt_note_id=?",(nid,)); c.commit()
+            return {'ok':True,'event':ev}
+        if not phone or not note: return {'ok':True,'ignored':True}
+        have=c.execute("SELECT id FROM internal_notes WHERE dt_note_id=? LIMIT 1",(nid,)).fetchone() if nid else None
+        if note.startswith(NOTE_MARK):
+            return {'ok':True,'ignored':'dashboard note echo'}
+        if have:
+            if ev=='note-updated': c.execute("UPDATE internal_notes SET note=? WHERE id=?",(note[:3000],have['id'])); c.commit()
+            return {'ok':True,'event':ev}
+        owner=_lookup_owner(c,phone[-10:])
+        uid=owner['user_id'] if owner else None
+        if uid is None:
+            a=c.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone(); uid=a['id'] if a else None
+        if uid is None: return {'ok':True,'ignored':'no user'}
+        c.execute("INSERT INTO internal_notes(user_id,phone,note,author,dt_note_id) VALUES(?,?,?,?,?)",(uid,phone,note[:3000],('DoubleTick · '+agent) if agent else 'DoubleTick',nid))
+        c.commit(); return {'ok':True,'event':ev,'saved':True}
+    finally: c.close()
+
 @app.get('/api/admin/internal-notes')
 def admin_all_internal_notes(q:str='',hr_id:int=0,limit:int=500,u=Depends(current_user)):
     if u['role']!='admin':
@@ -1838,7 +1920,7 @@ def admin_all_internal_notes(q:str='',hr_id:int=0,limit:int=500,u=Depends(curren
             where.append("(n.phone LIKE ? OR n.note LIKE ? OR COALESCE(us.username,'') LIKE ? OR COALESCE((SELECT MAX(cm.candidate_name) FROM chat_messages cm WHERE cm.phone=n.phone),'') LIKE ?)")
             params.extend([term,term,term,term])
         clause=(' WHERE '+' AND '.join(where)) if where else ''
-        rows=c.execute("SELECT n.id,n.user_id,n.phone,n.note,n.created_at,COALESCE(us.username,'Unknown') username,COALESCE((SELECT MAX(cm.candidate_name) FROM chat_messages cm WHERE cm.phone=n.phone),'') candidate_name FROM internal_notes n LEFT JOIN users us ON us.id=n.user_id"+clause+" ORDER BY n.id DESC LIMIT ?",tuple(params+[limit])).fetchall()
+        rows=c.execute("SELECT n.id,n.user_id,n.phone,n.note,n.created_at,COALESCE(NULLIF(n.author,''),us.username,'Unknown') username,COALESCE((SELECT MAX(cm.candidate_name) FROM chat_messages cm WHERE cm.phone=n.phone),'') candidate_name FROM internal_notes n LEFT JOIN users us ON us.id=n.user_id"+clause+" ORDER BY n.id DESC LIMIT ?",tuple(params+[limit])).fetchall()
         hrs=c.execute("SELECT id,username FROM users WHERE role='hr' ORDER BY username").fetchall()
         return {'notes':[dict(x) for x in rows],'hr_users':[dict(x) for x in hrs],'total':len(rows)}
     finally:
@@ -1852,7 +1934,7 @@ def get_internal_notes(phone:str,u=Depends(current_user)):
     c=db()
     try:
         if not _chat_phone_allowed(c,digits,u): raise HTTPException(403,'This conversation is not assigned to your HR account.')
-        rows=c.execute("SELECT n.id,n.user_id,n.phone,n.note,n.created_at,COALESCE(us.username,'Unknown') username FROM internal_notes n LEFT JOIN users us ON us.id=n.user_id WHERE n.phone=? ORDER BY n.id DESC LIMIT 200",(digits,)).fetchall()
+        rows=c.execute("SELECT n.id,n.user_id,n.phone,n.note,n.created_at,COALESCE(NULLIF(n.author,''),us.username,'Unknown') username FROM internal_notes n LEFT JOIN users us ON us.id=n.user_id WHERE n.phone=? ORDER BY n.id DESC LIMIT 200",(digits,)).fetchall()
         return [dict(x) for x in rows]
     finally: c.close()
 
@@ -1868,8 +1950,12 @@ async def add_internal_note(phone:str,request:Request,u=Depends(current_user)):
     c=db()
     try:
         if not _chat_phone_allowed(c,digits,u): raise HTTPException(403,'This conversation is not assigned to your HR account.')
-        c.execute("INSERT INTO internal_notes(user_id,phone,note) VALUES(?,?,?)",(u['id'],digits,note))
-        c.commit(); return {'ok':True,'message':'Internal note saved.'}
+        cur=c.execute("INSERT INTO internal_notes(user_id,phone,note) VALUES(?,?,?)",(u['id'],digits,note))
+        nid=cur.lastrowid
+        c.commit()
+        # Also create the note inside DoubleTick so agents see it in the real app (background, never blocks saving).
+        threading.Thread(target=_push_note_to_doubletick,args=(nid,digits,note,u['username']),daemon=True).start()
+        return {'ok':True,'message':'Internal note saved.'}
     finally: c.close()
 
 
@@ -2014,11 +2100,29 @@ def chats(u=Depends(current_user)):
     else:
         rows=c.execute("SELECT phone,MAX(candidate_name) candidate_name,MAX(created_at) last_at,COUNT(*) message_count,SUM(CASE WHEN direction='IN' AND COALESCE(is_read,0)=0 THEN 1 ELSE 0 END) unread_count FROM chat_messages WHERE user_id=? GROUP BY phone ORDER BY last_at DESC LIMIT 300",(u['id'],)).fetchall()
         sent=c.execute("SELECT phone,MAX(candidate_name) candidate_name,MAX(created_at) last_at,COUNT(*) message_count FROM logs WHERE user_id=? AND created_at>=? GROUP BY phone ORDER BY last_at DESC LIMIT 300",(u['id'],_chat_cutoff())).fetchall()
+    own={}; hr={}
+    if u['role']=='admin':
+        hr={x['id']:x['username'] for x in c.execute("SELECT id,username FROM users WHERE role='hr'").fetchall()}
+        def _own(ph,uid,force=True):
+            k=re.sub(r'\D','',str(ph or ''))[-10:]
+            if k and uid in hr and (force or k not in own): own[k]=uid
+        for x in c.execute("SELECT phone,user_id FROM logs WHERE created_at>=? AND COALESCE(phone,'')<>'' ORDER BY id ASC",(_chat_cutoff(),)).fetchall(): _own(x['phone'],x['user_id'])
+        try:
+            for x in c.execute("SELECT phone,user_id FROM chat_contacts").fetchall(): _own(x['phone'],x['user_id'],False)
+        except Exception:
+            try: c.rollback()
+            except Exception: pass
+        for x in c.execute("SELECT DISTINCT phone,user_id FROM chat_messages WHERE user_id IS NOT NULL").fetchall(): _own(x['phone'],x['user_id'],False)
     merged={re.sub(r'\D','',str(r['phone'] or '')):dict(r) for r in rows}
     for r in sent:
         key=re.sub(r'\D','',str(r['phone'] or ''))
         if key: merged[key]=({**dict(r), 'unread_count':0} if key not in merged else {**merged[key], 'last_at':max(str(merged[key].get('last_at') or ''),str(r['last_at'] or ''))})
-    c.close(); return sorted(merged.values(),key=lambda x:str(x.get('last_at') or ''),reverse=True)
+    c.close()
+    if u['role']=='admin':
+        for k,v in merged.items():
+            uid=own.get(k[-10:])
+            v['source']='hr' if uid else 'doubletick'; v['owner_id']=uid or 0; v['owner_name']=hr.get(uid,'') if uid else ''
+    return sorted(merged.values(),key=lambda x:str(x.get('last_at') or ''),reverse=True)
 
 
 @app.get('/api/chat-media/{msg_id}')

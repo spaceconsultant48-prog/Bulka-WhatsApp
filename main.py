@@ -449,7 +449,7 @@ def _import_phone(c, key, waba, d, start, oldest, now, st, only_user=None):
             sender=it.get('senderUser') if isinstance(it.get('senderUser'),dict) else {}
             who=str(sender.get('name') or '').strip()
             c.execute("INSERT INTO chat_messages(user_id,phone,candidate_name,direction,message_type,content,media_url,provider_message_id,created_at,is_read,admin_read) VALUES(?,?,?,?,?,?,?,?,?,1,1)",
-                      (owner_uid,d,str((owner['candidate_name'] if owner else '') or d)[:200],'OUT',mtype,((f'[DoubleTick · {who}] ' if who else '[DoubleTick] ')+text)[:5000],media,mid,wl))
+                      (owner_uid,d,str((owner['candidate_name'] if owner else '') or (st.get('names') or {}).get(d) or d)[:200],'OUT',mtype,((f'[DoubleTick · {who}] ' if who else '[DoubleTick] ')+text)[:5000],media,mid,wl))
             st['agent_inserted']=st.get('agent_inserted',0)+1; continue
         same=c.execute("SELECT id,media_url FROM chat_messages WHERE provider_message_id=? LIMIT 1",(mid,)).fetchone() if mid else None
         if same:
@@ -470,7 +470,7 @@ def _import_phone(c, key, waba, d, start, oldest, now, st, only_user=None):
                 c.execute("UPDATE chat_messages SET media_url=?,message_type=? WHERE id=?",(media,mtype,dup['id'])); st['links_added']=st.get('links_added',0)+1
             st['skipped_existing']=st.get('skipped_existing',0)+1; continue
         is_read=0 if (now-when).total_seconds()<48*3600 else 1
-        name=str((owner['candidate_name'] if owner else '') or d)[:200]
+        name=str((owner['candidate_name'] if owner else '') or (st.get('names') or {}).get(d) or d)[:200]
         c.execute("INSERT INTO chat_messages(user_id,phone,candidate_name,direction,message_type,content,media_url,provider_message_id,created_at,is_read,admin_read) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                   (owner_uid,d,name,'IN',mtype,text,media,mid,when.strftime('%Y-%m-%d %H:%M:%S'),is_read,is_read))
         st['inserted']=st.get('inserted',0)+1
@@ -535,6 +535,60 @@ def chats_backfill_status(u=Depends(current_user)):
     key=0 if u['role']=='admin' else u['id']
     return {**dict(_backfill_states.setdefault(key,_new_backfill_state())),'last_full_import':_auto_state.get('last_full') or 0}
 
+def _discover_dt_chats(key,waba,st,max_pages=3):
+    """Ask DoubleTick for its chat list (GET /chats, newest first) so chats that were started from the
+    DoubleTick app itself - never sent from this dashboard and without a reply yet - are found too.
+    Returns [(digits,name)] of chats active inside the retention window."""
+    from datetime import datetime, timedelta, timezone
+    cutoff_ms=int((datetime.now(timezone.utc)-timedelta(days=CHAT_RETENTION_DAYS)).timestamp()*1000)
+    out=[]; seen=set(); params={'limit':100,'status':'all','wabaNumbers':waba}
+    hdr={'Authorization':key,'Accept':'application/json'}
+    for _ in range(max_pages):
+        _dt_gate()
+        r=requests.get('https://public.doubletick.io/chats',headers=hdr,params=params,timeout=30)
+        if r.status_code!=200:
+            st['last_error']=f'chat list HTTP {r.status_code}: {r.text[:150]}'; break
+        data=r.json()
+        items=None
+        if isinstance(data,dict):
+            for k in ('chats','data','items','results'):
+                if isinstance(data.get(k),list): items=data[k]; break
+        elif isinstance(data,list): items=data
+        if not items: break
+        if not st.get('chat_sample'): st['chat_sample']=json.dumps(items[0],ensure_ascii=False,default=str)[:700]
+        oldest_seen=None
+        for it in items:
+            if not isinstance(it,dict): continue
+            lm=it.get('lastMessage') if isinstance(it.get('lastMessage'),dict) else {}
+            phone=''
+            for k in ('customerPhone','customerNumber','phoneNumber','phone','whatsappNumber','to','from','customerId'):
+                v=it.get(k)
+                if isinstance(v,str) and re.sub(r'\D','',v)[-10:] and len(re.sub(r'\D','',v))>=10: phone=re.sub(r'\D','',v); break
+            if not phone and isinstance(it.get('customer'),dict):
+                for k in ('phone','phoneNumber','customerPhone','number'):
+                    v=it['customer'].get(k)
+                    if isinstance(v,str) and len(re.sub(r'\D','',v))>=10: phone=re.sub(r'\D','',v); break
+            ts=None
+            for src in (lm,it):
+                for k in ('messageTime','lastMessageTime','timestamp','lastMessageTimestamp','updatedAt','time'):
+                    v=src.get(k)
+                    if isinstance(v,(int,float)) and v>1e11: ts=int(v); break
+                if ts: break
+            if ts: oldest_seen=ts if oldest_seen is None else min(oldest_seen,ts)
+            if not phone or (ts and ts<cutoff_ms): continue
+            if phone[-10:] in seen: continue
+            seen.add(phone[-10:])
+            name=''
+            for k in ('customerName','name','displayName','contactName'):
+                if isinstance(it.get(k),str) and it.get(k).strip(): name=it[k].strip()[:200]; break
+            out.append((phone,name))
+        po=data.get('paginationOptions') if isinstance(data,dict) else None
+        if not isinstance(po,dict) or not data.get('hasMoreChats'): break
+        if oldest_seen is not None and oldest_seen<cutoff_ms: break
+        if po.get('nextChatId'): params['nextChatId']=po['nextChatId']
+        if po.get('nextChatTimestamp'): params['nextChatTimestamp']=po['nextChatTimestamp']
+    return out
+
 # ---- Automatic sync: keeps chats up to date without pressing Import ----
 _auto_user_locks={}
 _auto_throttle={}
@@ -598,6 +652,17 @@ def run_auto_sync(limit=250, days=2, full=False, user_id=None):
                 rot=(cold[off:]+cold[:off])[:room2]
                 offs[scope]=(off+len(rot))%max(1,len(cold)) if cold else 0
                 batch=phones[:limit]+hot+rot
+            if user_id is None:
+                try:
+                    known=set(seen)|set(best.keys())
+                    extra=[]
+                    for d,nm in _discover_dt_chats(key,waba,st,max_pages=(30 if full else 2)):
+                        if d in known: continue
+                        extra.append(d); st.setdefault('names',{})[d]=nm
+                    batch=extra[:(5000 if full else 40)]+batch
+                    st['discovered']=len(extra)
+                except Exception as exc:
+                    st['last_error']='chat list: '+str(exc)[:150]
             for d in batch:
                 try:
                     _import_phone(c,key,waba,d,start,oldest,now,st,user_id)
@@ -614,7 +679,7 @@ def run_auto_sync(limit=250, days=2, full=False, user_id=None):
     finally:
         if got_gate: _auto_gate.release()
         lock.release()
-    st.pop('sample',None); _auto_state['last_summary']=st
+    st.pop('sample',None); st.pop('names',None); _auto_state['last_summary']=st
     if full: _auto_state['last_full']=time.time()
     return st
 

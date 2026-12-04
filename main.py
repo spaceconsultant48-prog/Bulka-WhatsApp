@@ -1970,7 +1970,7 @@ def _handle_note_webhook(payload):
         c.commit(); return {'ok':True,'event':ev,'saved':True}
     finally: c.close()
 
-# ---- Quick replies: shared ones (admin, user_id NULL) + each HR user's own ----
+# ---- Quick replies: one common list, visible to everybody; anyone can add, duplicates are skipped ----
 class QuickIn(BaseModel): title:str=Field(min_length=1,max_length=120); body:str=Field(min_length=1,max_length=4000)
 class QuickBulkIn(BaseModel): text:str=Field(min_length=1,max_length=200000)
 
@@ -1988,17 +1988,25 @@ def _quick_owner(u):
     return None if u['role']=='admin' else u['id']
 
 def _quick_scope(u):
-    return ("user_id IS NULL",()) if u['role']=='admin' else ("user_id=?",(u['id'],))
+    # Admin may change any quick reply; an HR user may change only the ones they added.
+    return ("1=1",()) if u['role']=='admin' else ("user_id=?",(u['id'],))
+
+def _quick_exists(c,body):
+    key=' '.join(str(body or '').lower().split())
+    for r in c.execute("SELECT body FROM quick_replies").fetchall():
+        if ' '.join(str(r['body'] or '').lower().split())==key: return True
+    return False
 
 @app.get('/api/quick-replies')
 def quick_replies_list(u=Depends(current_user)):
     c=db()
     try:
         _ensure_quick_table(c); c.commit()
-        rows=c.execute("SELECT id,title,body,user_id FROM quick_replies WHERE user_id IS NULL OR user_id=? ORDER BY title",(u['id'],)).fetchall()
+        rows=c.execute("SELECT q.id,q.title,q.body,q.user_id,us.username FROM quick_replies q LEFT JOIN users us ON us.id=q.user_id ORDER BY q.title").fetchall()
         out=[]
         for r in rows:
-            d=dict(r); d['shared']=d['user_id'] is None; d['mine']=(d['user_id'] is None and u['role']=='admin') or d['user_id']==u['id']; d.pop('user_id',None); out.append(d)
+            d=dict(r); d['added_by']=d.pop('username',None) or 'Admin'
+            d['mine']=u['role']=='admin' or d['user_id']==u['id']; d.pop('user_id',None); out.append(d)
         return out
     finally: c.close()
 
@@ -2006,12 +2014,14 @@ def quick_replies_list(u=Depends(current_user)):
 def quick_replies_add(x:QuickIn,u=Depends(current_user)):
     c=db()
     try:
-        _ensure_quick_table(c); c.execute("INSERT INTO quick_replies(title,body,user_id) VALUES(?,?,?)",(x.title.strip(),x.body.strip(),_quick_owner(u))); c.commit(); return {'ok':True}
+        _ensure_quick_table(c)
+        if _quick_exists(c,x.body): raise HTTPException(409,'A quick reply with the same message already exists, so there is no need to add it again.')
+        c.execute("INSERT INTO quick_replies(title,body,user_id) VALUES(?,?,?)",(x.title.strip(),x.body.strip(),_quick_owner(u))); c.commit(); return {'ok':True}
     finally: c.close()
 
 @app.post('/api/quick-replies/bulk')
 def quick_replies_bulk(x:QuickBulkIn,u=Depends(current_user)):
-    """Paste many replies at once. Separate entries with a line containing only ---; first line = title, rest = text."""
+    """Paste many replies at once (duplicates are skipped). Separate entries with a line containing only ---; first line = title, rest = text."""
     c=db(); n=0
     try:
         _ensure_quick_table(c)
@@ -2019,7 +2029,7 @@ def quick_replies_bulk(x:QuickBulkIn,u=Depends(current_user)):
             lines=[l.rstrip() for l in block.strip().splitlines()]
             if len(lines)<2 or not lines[0].strip(): continue
             title=lines[0].strip()[:120]; body='\n'.join(lines[1:]).strip()[:4000]
-            if body: c.execute("INSERT INTO quick_replies(title,body,user_id) VALUES(?,?,?)",(title,body,_quick_owner(u))); n+=1
+            if body and not _quick_exists(c,body): c.execute("INSERT INTO quick_replies(title,body,user_id) VALUES(?,?,?)",(title,body,_quick_owner(u))); n+=1
         c.commit(); return {'ok':True,'added':n}
     finally: c.close()
 

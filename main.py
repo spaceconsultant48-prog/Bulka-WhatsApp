@@ -1970,6 +1970,75 @@ def _handle_note_webhook(payload):
         c.commit(); return {'ok':True,'event':ev,'saved':True}
     finally: c.close()
 
+# ---- Quick replies: shared ones (admin, user_id NULL) + each HR user's own ----
+class QuickIn(BaseModel): title:str=Field(min_length=1,max_length=120); body:str=Field(min_length=1,max_length=4000)
+class QuickBulkIn(BaseModel): text:str=Field(min_length=1,max_length=200000)
+
+def _ensure_quick_table(c):
+    if DATABASE_URL:
+        c.execute("CREATE TABLE IF NOT EXISTS quick_replies(id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+        c.execute("ALTER TABLE quick_replies ADD COLUMN IF NOT EXISTS user_id BIGINT")
+    else:
+        c.execute("CREATE TABLE IF NOT EXISTS quick_replies(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        cols={r['name'] for r in c.execute('PRAGMA table_info(quick_replies)').fetchall()}
+        if 'user_id' not in cols: c.execute("ALTER TABLE quick_replies ADD COLUMN user_id INTEGER")
+
+def _quick_owner(u):
+    """Admin writes shared replies (user_id NULL); an HR user writes personal ones."""
+    return None if u['role']=='admin' else u['id']
+
+def _quick_scope(u):
+    return ("user_id IS NULL",()) if u['role']=='admin' else ("user_id=?",(u['id'],))
+
+@app.get('/api/quick-replies')
+def quick_replies_list(u=Depends(current_user)):
+    c=db()
+    try:
+        _ensure_quick_table(c); c.commit()
+        rows=c.execute("SELECT id,title,body,user_id FROM quick_replies WHERE user_id IS NULL OR user_id=? ORDER BY title",(u['id'],)).fetchall()
+        out=[]
+        for r in rows:
+            d=dict(r); d['shared']=d['user_id'] is None; d['mine']=(d['user_id'] is None and u['role']=='admin') or d['user_id']==u['id']; d.pop('user_id',None); out.append(d)
+        return out
+    finally: c.close()
+
+@app.post('/api/quick-replies')
+def quick_replies_add(x:QuickIn,u=Depends(current_user)):
+    c=db()
+    try:
+        _ensure_quick_table(c); c.execute("INSERT INTO quick_replies(title,body,user_id) VALUES(?,?,?)",(x.title.strip(),x.body.strip(),_quick_owner(u))); c.commit(); return {'ok':True}
+    finally: c.close()
+
+@app.post('/api/quick-replies/bulk')
+def quick_replies_bulk(x:QuickBulkIn,u=Depends(current_user)):
+    """Paste many replies at once. Separate entries with a line containing only ---; first line = title, rest = text."""
+    c=db(); n=0
+    try:
+        _ensure_quick_table(c)
+        for block in re.split(r'(?m)^\s*---+\s*$',x.text):
+            lines=[l.rstrip() for l in block.strip().splitlines()]
+            if len(lines)<2 or not lines[0].strip(): continue
+            title=lines[0].strip()[:120]; body='\n'.join(lines[1:]).strip()[:4000]
+            if body: c.execute("INSERT INTO quick_replies(title,body,user_id) VALUES(?,?,?)",(title,body,_quick_owner(u))); n+=1
+        c.commit(); return {'ok':True,'added':n}
+    finally: c.close()
+
+@app.put('/api/quick-replies/{qid}')
+def quick_replies_edit(qid:int,x:QuickIn,u=Depends(current_user)):
+    c=db()
+    try:
+        _ensure_quick_table(c); w,p=_quick_scope(u)
+        c.execute(f"UPDATE quick_replies SET title=?,body=? WHERE id=? AND {w}",(x.title.strip(),x.body.strip(),qid)+p); c.commit(); return {'ok':True}
+    finally: c.close()
+
+@app.delete('/api/quick-replies/{qid}')
+def quick_replies_delete(qid:int,u=Depends(current_user)):
+    c=db()
+    try:
+        _ensure_quick_table(c); w,p=_quick_scope(u)
+        c.execute(f"DELETE FROM quick_replies WHERE id=? AND {w}",(qid,)+p); c.commit(); return {'ok':True}
+    finally: c.close()
+
 @app.get('/api/admin/internal-notes')
 def admin_all_internal_notes(q:str='',hr_id:int=0,limit:int=500,u=Depends(current_user)):
     if u['role']!='admin':

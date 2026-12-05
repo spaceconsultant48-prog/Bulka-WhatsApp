@@ -76,7 +76,7 @@ def db():
         c.execute("CREATE TABLE IF NOT EXISTS logs(id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, candidate_name TEXT, phone TEXT, kind TEXT, template_name TEXT, status TEXT, detail TEXT, provider_message_id TEXT DEFAULT '', status_updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
         c.execute("CREATE TABLE IF NOT EXISTS doubletick_webhook_events(id BIGSERIAL PRIMARY KEY, event_type TEXT DEFAULT '', provider_message_id TEXT DEFAULT '', recipient_phone TEXT DEFAULT '', provider_status TEXT DEFAULT '', normalized_status TEXT DEFAULT '', detail TEXT DEFAULT '', payload_json TEXT DEFAULT '', matched_log_id BIGINT, processing_result TEXT DEFAULT '', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
         log_cols={r['name'] for r in c.execute("SELECT column_name AS name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='logs'").fetchall()}
-        for col,ddl in {'provider_message_id':"TEXT DEFAULT ''",'status_updated_at':"TIMESTAMP DEFAULT CURRENT_TIMESTAMP"}.items():
+        for col,ddl in {'provider_message_id':"TEXT DEFAULT ''",'status_updated_at':"TIMESTAMP DEFAULT CURRENT_TIMESTAMP",'body_text':"TEXT DEFAULT ''"}.items():
             if col not in log_cols: c.execute(f'ALTER TABLE logs ADD COLUMN {col} {ddl}')
         c.commit(); return c
     c=sqlite3.connect(os.getenv('DATABASE_PATH', str(BASE/'data'/'app.db'))); c.row_factory=sqlite3.Row
@@ -99,7 +99,7 @@ def db():
     c.execute("CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, candidate_name TEXT, phone TEXT, kind TEXT, template_name TEXT, status TEXT, detail TEXT, provider_message_id TEXT DEFAULT '', status_updated_at TEXT DEFAULT CURRENT_TIMESTAMP, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     c.execute("CREATE TABLE IF NOT EXISTS doubletick_webhook_events(id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT DEFAULT '', provider_message_id TEXT DEFAULT '', recipient_phone TEXT DEFAULT '', provider_status TEXT DEFAULT '', normalized_status TEXT DEFAULT '', detail TEXT DEFAULT '', payload_json TEXT DEFAULT '', matched_log_id INTEGER, processing_result TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     existing_logs={r['name'] for r in c.execute('PRAGMA table_info(logs)').fetchall()}
-    for col,ddl in {'provider_message_id':"TEXT DEFAULT ''",'status_updated_at':"TEXT DEFAULT CURRENT_TIMESTAMP"}.items():
+    for col,ddl in {'provider_message_id':"TEXT DEFAULT ''",'status_updated_at':"TEXT DEFAULT CURRENT_TIMESTAMP",'body_text':"TEXT DEFAULT ''"}.items():
         if col not in existing_logs: c.execute(f'ALTER TABLE logs ADD COLUMN {col} {ddl}')
     c.commit(); return c
 
@@ -984,6 +984,20 @@ def send_candidate_csv(x:CsvSendIn,u=Depends(current_user)):
         return {'ok':True,'summary':{'total':len(results),'sent':sum(z['status'] in ('SENT','DELIVERED','READ','ENQUEUED') for z in results),'failed':sum(z['status']=='FAILED' for z in results),'skipped':sum(z['status']=='SKIPPED_RECENT' for z in results)},'results':results}
     finally: c.close()
 
+def _render_template_text(c,template_name,fields):
+    """Full text of a saved template (header, body, footer). Variables are filled from the candidate when known;
+    otherwise the {{1}}, {{2}} placeholders stay visible."""
+    if not str(template_name or '').strip(): return ''
+    row=c.execute("SELECT content,header_text,footer_text FROM templates WHERE LOWER(template_name)=LOWER(?) ORDER BY id DESC LIMIT 1",(str(template_name).strip(),)).fetchone()
+    if not row: return ''
+    body=str(row['content'] or '')
+    if fields is not None:
+        names=[v.strip() for v in os.getenv('WHATSAPP_TEMPLATE_VARIABLES','').split(',') if v.strip()]
+        vals={'doctor_name':fields.get('name'),'name':fields.get('name'),'specialization':fields.get('specialization'),'city':fields.get('city'),'state':fields.get('state')}
+        for i,n in enumerate(names,1): body=body.replace('{{%d}}'%i,str(vals.get(n) or ''))
+    parts=[str(row['header_text'] or '').strip(),body.strip(),str(row['footer_text'] or '').strip()]
+    return '\n\n'.join(x for x in parts if x)
+
 @app.get('/api/templates')
 def templates(u=Depends(current_user)):
     c=db(); rows=c.execute('SELECT * FROM templates WHERE user_id=? ORDER BY id DESC',(u['id'],)).fetchall(); c.close(); return [dict(r) for r in rows]
@@ -1049,6 +1063,29 @@ def dt_error(resp):
     try: body=resp.json()
     except Exception: body={'raw':resp.text[:1000]}
     return body
+
+@app.put('/api/templates/{tid}')
+def edit_template(tid:int,x:TemplateIn,u=Depends(current_user)):
+    c=db()
+    try:
+        row=c.execute('SELECT * FROM templates WHERE id=? AND user_id=?',(tid,u['id'])).fetchone()
+        if not row: raise HTTPException(404,'Template not found')
+        if not x.name.strip(): raise HTTPException(400,'Template display name is required')
+        if row['approval_status'] in ('PENDING','APPROVED'):
+            # WhatsApp/Meta locks the text of a submitted template, so only the dashboard display name can change.
+            c.execute('UPDATE templates SET name=? WHERE id=?',(x.name.strip(),tid)); c.commit()
+            return {'ok':True,'message':'Display name updated. The text of a submitted/approved template is locked by WhatsApp.'}
+        if not x.content.strip(): raise HTTPException(400,'Template content is required')
+        if len(x.content.strip())>1024: raise HTTPException(400,'WhatsApp template body must be 1024 characters or fewer')
+        if x.language.strip() not in ('en','hi','en_US','hi_IN'): raise HTTPException(400,'Use a supported language code such as en or hi')
+        if x.category.upper() not in ('MARKETING','UTILITY'): raise HTTPException(400,'Category must be MARKETING or UTILITY')
+        if x.header_media_url and x.header_text.strip(): raise HTTPException(400,'Use either an image header or a text header, not both.')
+        if x.header_media_url and not x.header_media_url.startswith('https://'): raise HTTPException(400,'Uploaded image URL must be HTTPS.')
+        media=x.header_media_url or ('' if x.header_text.strip() else (row['header_media_url'] or ''))
+        c.execute("UPDATE templates SET name=?,content=?,template_name=?,language=?,category=?,header_text=?,footer_text=?,header_media_url=?,approval_status='DRAFT' WHERE id=?",
+                  (x.name.strip(),x.content.strip(),x.template_name.strip(),x.language.strip(),x.category.upper(),x.header_text.strip(),x.footer_text.strip(),media,tid))
+        c.commit(); return {'ok':True,'message':'Template updated. Submit it again for approval.'}
+    finally: c.close()
 
 @app.post('/api/templates/{tid}/submit')
 def submit_template(tid:int,u=Depends(current_user)):
@@ -1844,6 +1881,9 @@ def send(x:SendIn,u=Depends(current_user)):
             if _is_frequency_capping(detail):
                 status='FREQUENCY_CAPPING'
         # Commit each candidate immediately. A later timeout/restart must not roll back earlier results.
+        try:
+            c.execute('UPDATE logs SET body_text=? WHERE id=?',(_render_template_text(c,x.template_name.strip(),f)[:4000],log_id))
+        except Exception: pass
         current=c.execute('SELECT status FROM logs WHERE id=?',(log_id,)).fetchone()
         current_status=str(current['status'] or '') if current else ''
         final_states=('SENT','DELIVERED','READ','FAILED','FREQUENCY_CAPPING')
@@ -2303,12 +2343,22 @@ def chat_detail(phone:str,u=Depends(current_user)):
     c=db()
     if u['role']=='admin':
         incoming=c.execute('SELECT id,user_id,phone,candidate_name,direction,message_type,content,media_url,provider_message_id,created_at FROM chat_messages WHERE phone=? ORDER BY id ASC LIMIT 1000',(digits,)).fetchall()
-        outgoing=c.execute("SELECT id,user_id,phone,candidate_name,'OUT' direction,kind message_type,template_name content,'' media_url,provider_message_id,created_at,status,detail FROM logs WHERE REPLACE(REPLACE(REPLACE(phone,'+',''),' ',''),'-','') LIKE ? AND created_at>=? ORDER BY id ASC LIMIT 1000",('%'+digits[-10:],_chat_cutoff())).fetchall()
+        outgoing=c.execute("SELECT id,user_id,phone,candidate_name,'OUT' direction,kind message_type,template_name content,'' media_url,provider_message_id,created_at,status,detail,body_text FROM logs WHERE REPLACE(REPLACE(REPLACE(phone,'+',''),' ',''),'-','') LIKE ? AND created_at>=? ORDER BY id ASC LIMIT 1000",('%'+digits[-10:],_chat_cutoff())).fetchall()
     else:
         incoming=c.execute('SELECT id,user_id,phone,candidate_name,direction,message_type,content,media_url,provider_message_id,created_at FROM chat_messages WHERE phone=? AND user_id=? ORDER BY id ASC LIMIT 1000',(digits,u['id'])).fetchall()
-        outgoing=c.execute("SELECT id,user_id,phone,candidate_name,'OUT' direction,kind message_type,template_name content,'' media_url,provider_message_id,created_at,status,detail FROM logs WHERE user_id=? AND REPLACE(REPLACE(REPLACE(phone,'+',''),' ',''),'-','') LIKE ? AND created_at>=? ORDER BY id ASC LIMIT 1000",(u['id'],'%'+digits[-10:],_chat_cutoff())).fetchall()
+        outgoing=c.execute("SELECT id,user_id,phone,candidate_name,'OUT' direction,kind message_type,template_name content,'' media_url,provider_message_id,created_at,status,detail,body_text FROM logs WHERE user_id=? AND REPLACE(REPLACE(REPLACE(phone,'+',''),' ',''),'-','') LIKE ? AND created_at>=? ORDER BY id ASC LIMIT 1000",(u['id'],'%'+digits[-10:],_chat_cutoff())).fetchall()
     items=[dict(x) for x in incoming]+[dict(x) for x in outgoing]
     items.sort(key=lambda x:str(x.get('created_at') or ''))
+    cache={}
+    for it in items:
+        if 'body_text' not in it: continue
+        body=str(it.pop('body_text') or '').strip()
+        tname=re.sub(r'^CSV:\s*','',str(it.get('content') or '').strip(),flags=re.I)
+        if not tname or it.get('message_type') not in ('approved','csv','custom','webhook_reconciled'): continue
+        if not body:
+            if tname not in cache: cache[tname]=_render_template_text(c,tname,None)
+            body=cache[tname]
+        if body: it['template_label']=tname; it['content']=body
     c.close(); return items
 
 @app.get('/api/history')

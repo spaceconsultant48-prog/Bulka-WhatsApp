@@ -2281,7 +2281,7 @@ def analytics(days: int = 30, user_id: int = 0, u=Depends(current_user)):
 def chats(u=Depends(current_user)):
     c=db()
     if u['role']=='admin':
-        rows=c.execute("SELECT phone,MAX(candidate_name) candidate_name,MAX(created_at) last_at,COUNT(*) message_count,SUM(CASE WHEN direction='IN' AND COALESCE(admin_read,0)=0 THEN 1 ELSE 0 END) unread_count FROM chat_messages GROUP BY phone ORDER BY last_at DESC LIMIT 500").fetchall()
+        rows=c.execute("SELECT phone,MAX(candidate_name) candidate_name,MAX(created_at) last_at,COUNT(*) message_count,SUM(CASE WHEN direction='IN' AND COALESCE(admin_read,0)=0 THEN 1 ELSE 0 END) unread_count,SUM(CASE WHEN direction='IN' THEN 1 ELSE 0 END) in_count,SUM(CASE WHEN direction='IN' AND COALESCE(is_read,0)=0 THEN 1 ELSE 0 END) hr_unread FROM chat_messages GROUP BY phone ORDER BY last_at DESC LIMIT 500").fetchall()
         sent=c.execute("SELECT phone,MAX(candidate_name) candidate_name,MAX(created_at) last_at,COUNT(*) message_count FROM logs WHERE created_at>=? GROUP BY phone ORDER BY last_at DESC LIMIT 500",(_chat_cutoff(),)).fetchall()
     else:
         rows=c.execute("SELECT phone,MAX(candidate_name) candidate_name,MAX(created_at) last_at,COUNT(*) message_count,SUM(CASE WHEN direction='IN' AND COALESCE(is_read,0)=0 THEN 1 ELSE 0 END) unread_count FROM chat_messages WHERE user_id=? GROUP BY phone ORDER BY last_at DESC LIMIT 300",(u['id'],)).fetchall()
@@ -2308,6 +2308,8 @@ def chats(u=Depends(current_user)):
         for k,v in merged.items():
             uid=own.get(k[-10:])
             v['source']='hr' if uid else 'doubletick'; v['owner_id']=uid or 0; v['owner_name']=hr.get(uid,'') if uid else ''
+            n_in=int(v.get('in_count') or 0); n_un=int(v.get('hr_unread') or 0)
+            v['hr_status']=('' if not uid or n_in==0 else ('unread' if n_un>0 else 'read')); v['hr_unread']=n_un if uid else 0
     return sorted(merged.values(),key=lambda x:str(x.get('last_at') or ''),reverse=True)
 
 

@@ -1040,7 +1040,8 @@ async def upload_template_image(file:UploadFile=File(...), u=Depends(current_use
 def save_template(x:TemplateIn,u=Depends(current_user)):
     if x.kind not in ('approved','custom'): raise HTTPException(400,'Template kind must be approved or custom')
     if not x.name.strip() or not x.content.strip(): raise HTTPException(400,'Template name and content are required')
-    if len(x.content.strip())>1024: raise HTTPException(400,'WhatsApp template body must be 1024 characters or fewer')
+    if len(x.content.strip())>1024: raise HTTPException(400,f'Template body is {len(x.content.strip())} characters; WhatsApp allows at most 1024. Nothing was saved or submitted.')
+    if len(x.header_text.strip())>60 or len(x.footer_text.strip())>60: raise HTTPException(400,'Header and footer must each be 60 characters or fewer.')
     if x.language.strip() not in ('en','hi','en_US','hi_IN'): raise HTTPException(400,'Use a supported language code such as en or hi')
     if x.category.upper() not in ('MARKETING','UTILITY'): raise HTTPException(400,'Category must be MARKETING or UTILITY')
     if x.header_media_url and x.header_text.strip(): raise HTTPException(400,'Use either an image header or a text header, not both.')
@@ -1076,7 +1077,8 @@ def edit_template(tid:int,x:TemplateIn,u=Depends(current_user)):
             c.execute('UPDATE templates SET name=? WHERE id=?',(x.name.strip(),tid)); c.commit()
             return {'ok':True,'message':'Display name updated. The text of a submitted/approved template is locked by WhatsApp.'}
         if not x.content.strip(): raise HTTPException(400,'Template content is required')
-        if len(x.content.strip())>1024: raise HTTPException(400,'WhatsApp template body must be 1024 characters or fewer')
+        if len(x.content.strip())>1024: raise HTTPException(400,f'Template body is {len(x.content.strip())} characters; WhatsApp allows at most 1024. Nothing was saved or submitted.')
+        if len(x.header_text.strip())>60 or len(x.footer_text.strip())>60: raise HTTPException(400,'Header and footer must each be 60 characters or fewer.')
         if x.language.strip() not in ('en','hi','en_US','hi_IN'): raise HTTPException(400,'Use a supported language code such as en or hi')
         if x.category.upper() not in ('MARKETING','UTILITY'): raise HTTPException(400,'Category must be MARKETING or UTILITY')
         if x.header_media_url and x.header_text.strip(): raise HTTPException(400,'Use either an image header or a text header, not both.')

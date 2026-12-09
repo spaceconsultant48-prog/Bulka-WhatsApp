@@ -43,7 +43,7 @@ class PgDB:
             return PgCursor(cur)
         sql=sql.replace("date(created_at,'+5 hours','+30 minutes')=date('now','+5 hours','+30 minutes')", "(created_at::timestamp + interval '5 hours 30 minutes')::date=(CURRENT_TIMESTAMP + interval '5 hours 30 minutes')::date")
         sql=sql.replace('?', '%s')
-        wants_id=sql.lstrip().upper().startswith('INSERT INTO LOGS ') and 'RETURNING' not in sql.upper()
+        wants_id=sql.lstrip().upper().startswith(('INSERT INTO LOGS ','INSERT INTO INTERNAL_NOTES ')) and 'RETURNING' not in sql.upper()
         if wants_id: sql += ' RETURNING id'
         cur=self.conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(sql, params)
@@ -856,6 +856,7 @@ def candidates(
 _csv_uploads = {}
 _csv_upload_lock = threading.Lock()
 
+EMAIL_RE=re.compile(r'^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$')
 def _csv_norm(v): return re.sub(r'[^a-z0-9]+','',str(v or '').lower())
 def _csv_field(row, aliases):
     lookup={_csv_norm(k):v for k,v in row.items()}
@@ -872,8 +873,10 @@ def _csv_candidate(row):
     spec=_csv_field(row,['Specialization','Specialisation','Specialty','Speciality','Department'])
     state=_csv_field(row,['State','Location State','Candidate State','Preferred State'])
     city=_csv_field(row,['City','Location City','Preferred City'])
+    email=str(_csv_field(row,['Email','Email ID','Email Address','E-mail','Mail ID']) or '').strip().lower()
+    if not EMAIL_RE.match(email): email=''
     # Consent is confirmed by the sender at campaign time; it is not inferred from a CSV column.
-    return {'name':str(name or '').strip(),'phone':phone(mobile),'specialization':str(spec or '').strip(),'state':str(state or '').strip(),'city':str(city or '').strip(),'opt_in':False,'_raw':row}
+    return {'name':str(name or '').strip(),'phone':phone(mobile),'specialization':str(spec or '').strip(),'state':str(state or '').strip(),'city':str(city or '').strip(),'email':email,'opt_in':False,'_raw':row}
 
 @app.post('/api/csv/upload')
 async def upload_candidate_csv(file: UploadFile=File(...), u=Depends(current_user)):
@@ -901,14 +904,17 @@ def preview_candidate_csv(x:CsvPreviewIn,u=Depends(current_user)):
     item=_csv_uploads.get(x.upload_id)
     if not item or item['user_id']!=u['id']: raise HTTPException(404,'CSV upload expired. Please upload it again.')
     candidates=[_csv_candidate(r) for r in item['rows']]
-    seen=set(); result=[]
+    seen=set(); seen_mail=set(); result=[]
     for i,cand in enumerate(candidates):
         digits=re.sub(r'\D','',cand['phone'])
         duplicate=digits in seen if digits else False
         if digits: seen.add(digits)
-        result.append({'id':str(i),'name':cand['name'] or 'Unnamed candidate','phone_display':cand['phone'],'specialization':cand['specialization'],'state':cand['state'],'city':cand['city'],'phone_valid':len(digits)>=12,'opt_in':False,'duplicate':duplicate,'sendable':bool(cand['phone']) and len(digits)>=12 and not duplicate})
+        em=cand.get('email') or ''
+        mail_dup=bool(em) and em in seen_mail
+        if em: seen_mail.add(em)
+        result.append({'id':str(i),'name':cand['name'] or 'Unnamed candidate','phone_display':cand['phone'],'email':em,'specialization':cand['specialization'],'state':cand['state'],'city':cand['city'],'phone_valid':len(digits)>=12,'opt_in':False,'duplicate':duplicate,'sendable':bool(cand['phone']) and len(digits)>=12 and not duplicate,'email_sendable':bool(em) and not mail_dup,'email_duplicate':mail_dup})
     item['candidates']=candidates
-    return {'total':len(result),'sendable':sum(1 for x in result if x['sendable']),'candidates':result}
+    return {'total':len(result),'sendable':sum(1 for x in result if x['sendable']),'email_sendable':sum(1 for x in result if x['email_sendable']),'candidates':result}
 
 def _recently_messaged(c,phones,days=None):
     """Return {last10digits: (created_at,user_id)} for numbers that already got a message in the last `days` days
@@ -934,13 +940,14 @@ def send_candidate_csv(x:CsvSendIn,u=Depends(current_user)):
     if not x.template_name.strip(): raise HTTPException(400,'Approved DoubleTick template name is required.')
     from matcher import send_doubletick_candidate_message
     rows=item.get('candidates') or [_csv_candidate(r) for r in item['rows']]
-    wanted=set(x.candidate_ids); chosen=[]
+    wanted=set(x.candidate_ids); chosen=[]; invalid=[]
     for i,cand in enumerate(rows):
         digits=re.sub(r'\D','',cand['phone'])
         if str(i) in wanted:
-            if not cand['phone'] or len(digits)<12: raise HTTPException(400,'Selected CSV contains an invalid phone number.')
-            chosen.append((i,cand))
-    if len(chosen)!=len(wanted): raise HTTPException(400,'Some selected CSV rows are invalid. Preview the CSV again.')
+            if not cand['phone'] or len(digits)<12: invalid.append(cand)
+            else: chosen.append((i,cand))
+    if len(chosen)+len(invalid)!=len(wanted): raise HTTPException(400,'Some selected CSV rows are invalid. Preview the CSV again.')
+    if not chosen: raise HTTPException(400,'None of the selected rows has a valid WhatsApp phone number.')
     c=db()
     try:
         approved=c.execute("SELECT id FROM templates WHERE user_id=? AND template_name=? AND approval_status='APPROVED'",(u['id'],x.template_name.strip())).fetchone()
@@ -956,7 +963,7 @@ def send_candidate_csv(x:CsvSendIn,u=Depends(current_user)):
             used=c.execute("SELECT COUNT(*) n FROM logs WHERE user_id=? AND date(created_at,'+5 hours','+30 minutes')=date('now','+5 hours','+30 minutes')",(u['id'],)).fetchone()['n']
             remaining=max(0,limit-used)
             if len(chosen)>remaining: raise HTTPException(429,f'Daily WhatsApp limit reached. You can attempt {remaining} more message(s) today.')
-        results=[]
+        results=[{'name':cd['name'],'status':'SKIPPED_INVALID','detail':'No valid phone number'} for cd in invalid]
         recent=_recently_messaged(c,[cd['phone'] for _,cd in chosen])
         todo=[]
         for i,cand in chosen:
@@ -981,7 +988,7 @@ def send_candidate_csv(x:CsvSendIn,u=Depends(current_user)):
             except Exception as exc: detail=str(exc)[:1500]
             c.execute("INSERT INTO logs(user_id,candidate_name,phone,kind,template_name,status,detail,provider_message_id,status_updated_at) VALUES(?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)",(u['id'],cand['name'],cand['phone'],'csv','CSV: '+x.template_name.strip(),status,detail,provider_id))
             c.commit(); results.append({'name':cand['name'],'status':status,'detail':detail})
-        return {'ok':True,'summary':{'total':len(results),'sent':sum(z['status'] in ('SENT','DELIVERED','READ','ENQUEUED') for z in results),'failed':sum(z['status']=='FAILED' for z in results),'skipped':sum(z['status']=='SKIPPED_RECENT' for z in results)},'results':results}
+        return {'ok':True,'summary':{'total':len(results),'sent':sum(z['status'] in ('SENT','DELIVERED','READ','ENQUEUED') for z in results),'failed':sum(z['status']=='FAILED' for z in results),'skipped':sum(z['status']=='SKIPPED_RECENT' for z in results),'invalid':sum(z['status']=='SKIPPED_INVALID' for z in results)},'results':results}
     finally: c.close()
 
 def _render_template_text(c,template_name,fields):
@@ -2089,6 +2096,227 @@ def quick_replies_delete(qid:int,u=Depends(current_user)):
     try:
         _ensure_quick_table(c); w,p=_quick_scope(u)
         c.execute(f"DELETE FROM quick_replies WHERE id=? AND {w}",(qid,)+p); c.commit(); return {'ok':True}
+    finally: c.close()
+
+# ---- Email campaigns through Brevo (transactional API) ----
+class EmailTemplateIn(BaseModel): name:str=Field(min_length=1,max_length=120); subject:str=Field(min_length=1,max_length=200); body_html:str=Field(min_length=1,max_length=400000)
+class EmailSendIn(BaseModel): upload_id:str; candidate_ids:list[str]; template_id:int; subject:str=''; confirm_opt_in:bool=False
+class EmailTestIn(BaseModel): to:str
+
+def _ensure_email_tables(c):
+    if DATABASE_URL:
+        c.execute("CREATE TABLE IF NOT EXISTS email_templates(id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, name TEXT NOT NULL, subject TEXT NOT NULL, body_html TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+        c.execute("CREATE TABLE IF NOT EXISTS email_images(token TEXT PRIMARY KEY, user_id BIGINT, filename TEXT, content_type TEXT, data BYTEA, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+        c.execute("CREATE TABLE IF NOT EXISTS email_logs(id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, candidate_name TEXT, email TEXT, subject TEXT, template_name TEXT, status TEXT, detail TEXT, provider_message_id TEXT DEFAULT '', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+    else:
+        c.execute("CREATE TABLE IF NOT EXISTS email_templates(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, name TEXT NOT NULL, subject TEXT NOT NULL, body_html TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        c.execute("CREATE TABLE IF NOT EXISTS email_images(token TEXT PRIMARY KEY, user_id INTEGER, filename TEXT, content_type TEXT, data BLOB, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        c.execute("CREATE TABLE IF NOT EXISTS email_logs(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, candidate_name TEXT, email TEXT, subject TEXT, template_name TEXT, status TEXT, detail TEXT, provider_message_id TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+    c.commit()
+
+def _clean_email_html(h):
+    """Templates are written by logged-in team members, but still strip anything executable."""
+    h=str(h or '')
+    h=re.sub(r'(?is)<(script|iframe|object|embed|style|form)\b[^>]*>.*?</\1\s*>','',h)
+    h=re.sub(r'(?is)<(script|iframe|object|embed|style|form)\b[^>]*/?>','',h)
+    h=re.sub(r'(?i)\son\w+\s*=\s*("[^"]*"|\'[^\']*\'|[^\s>]+)','',h)
+    h=re.sub(r'(?i)javascript:','',h)
+    return h
+
+def _email_fill(text,cand,html_mode):
+    import html as _html
+    vals={'name':cand.get('name') or '','specialization':cand.get('specialization') or '','city':cand.get('city') or '','state':cand.get('state') or '','email':cand.get('email') or '','phone':cand.get('phone') or ''}
+    def sub(m):
+        v=str(vals.get(m.group(1).lower(),''))
+        return _html.escape(v) if html_mode else v
+    return re.sub(r'\{\{\s*(\w+)\s*\}\}',sub,str(text or ''))
+
+def _email_wrap(body_html):
+    footer=os.getenv('EMAIL_FOOTER',"You received this email from Space Consultant. If you do not wish to receive such emails, reply to this email with the word 'unsubscribe'.")
+    return ('<html><body style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.55;color:#222">'
+            +body_html+'<hr style="border:none;border-top:1px solid #ddd;margin:24px 0 10px"><p style="font-size:12px;color:#777">'
+            +footer.replace('<','&lt;')+'</p></body></html>')
+
+def _brevo_send(to_email,to_name,subject,html):
+    key=os.getenv('BREVO_API_KEY','').strip(); sender=os.getenv('BREVO_SENDER_EMAIL','').strip()
+    if not key or not sender: raise RuntimeError('Set BREVO_API_KEY and BREVO_SENDER_EMAIL in the backend environment variables.')
+    payload={'sender':{'name':os.getenv('BREVO_SENDER_NAME','Space Consultant'),'email':sender},
+             'to':[({'email':to_email,'name':to_name} if to_name else {'email':to_email})],'subject':subject,'htmlContent':html}
+    rt=os.getenv('BREVO_REPLY_TO','').strip()
+    if rt: payload['replyTo']={'email':rt}
+    r=requests.post('https://api.brevo.com/v3/smtp/email',headers={'api-key':key,'accept':'application/json','content-type':'application/json'},json=payload,timeout=30)
+    if r.status_code not in (200,201,202): raise RuntimeError(f'Brevo HTTP {r.status_code}: {r.text[:300]}')
+    try: return str(r.json().get('messageId') or '')
+    except Exception: return ''
+
+@app.get('/api/email-templates')
+def email_templates_list(u=Depends(current_user)):
+    c=db()
+    try:
+        _ensure_email_tables(c)
+        return [dict(r) for r in c.execute("SELECT id,name,subject,body_html,created_at FROM email_templates WHERE user_id=? ORDER BY id DESC",(u['id'],)).fetchall()]
+    finally: c.close()
+
+@app.post('/api/email-templates')
+def email_templates_add(x:EmailTemplateIn,u=Depends(current_user)):
+    c=db()
+    try:
+        _ensure_email_tables(c)
+        c.execute("INSERT INTO email_templates(user_id,name,subject,body_html) VALUES(?,?,?,?)",(u['id'],x.name.strip(),x.subject.strip(),_clean_email_html(x.body_html)))
+        c.commit(); return {'ok':True}
+    finally: c.close()
+
+@app.put('/api/email-templates/{tid}')
+def email_templates_edit(tid:int,x:EmailTemplateIn,u=Depends(current_user)):
+    c=db()
+    try:
+        _ensure_email_tables(c)
+        c.execute("UPDATE email_templates SET name=?,subject=?,body_html=? WHERE id=? AND user_id=?",(x.name.strip(),x.subject.strip(),_clean_email_html(x.body_html),tid,u['id']))
+        c.commit(); return {'ok':True}
+    finally: c.close()
+
+@app.delete('/api/email-templates/{tid}')
+def email_templates_delete(tid:int,u=Depends(current_user)):
+    c=db()
+    try:
+        _ensure_email_tables(c); c.execute("DELETE FROM email_templates WHERE id=? AND user_id=?",(tid,u['id'])); c.commit(); return {'ok':True}
+    finally: c.close()
+
+@app.post('/api/email-templates/{tid}/test')
+def email_templates_test(tid:int,x:EmailTestIn,u=Depends(current_user)):
+    to=x.to.strip().lower()
+    if not EMAIL_RE.match(to): raise HTTPException(400,'Enter a valid email address.')
+    c=db()
+    try:
+        _ensure_email_tables(c)
+        t=c.execute("SELECT * FROM email_templates WHERE id=? AND user_id=?",(tid,u['id'])).fetchone()
+        if not t: raise HTTPException(404,'Email template not found')
+    finally: c.close()
+    sample={'name':'Dr Sample','specialization':'Cardiology','city':'Delhi','state':'Delhi','email':to,'phone':''}
+    try:
+        _brevo_send(to,'',('[TEST] '+_email_fill(t['subject'],sample,False))[:250],_email_wrap(_email_fill(t['body_html'],sample,True)))
+    except Exception as exc: raise HTTPException(502,str(exc)[:400])
+    return {'ok':True,'message':'Test email sent to '+to}
+
+@app.post('/api/email-images')
+async def email_image_upload(request:Request,file:UploadFile=File(...),u=Depends(current_user)):
+    ct=(file.content_type or '').lower(); name=(file.filename or 'image').strip()
+    if ct not in ('image/jpeg','image/png','image/gif','image/webp'):
+        ext=name.lower().rsplit('.',1)[-1]
+        ct={'jpg':'image/jpeg','jpeg':'image/jpeg','png':'image/png','gif':'image/gif','webp':'image/webp'}.get(ext,'')
+    if not ct: raise HTTPException(400,'Please upload a JPG, PNG, GIF or WEBP image.')
+    data=await file.read(3*1024*1024+1)
+    if not data: raise HTTPException(400,'Selected image is empty.')
+    if len(data)>3*1024*1024: raise HTTPException(413,'Image must be 3 MB or smaller.')
+    token=secrets.token_urlsafe(18)
+    c=db()
+    try:
+        _ensure_email_tables(c)
+        c.execute("INSERT INTO email_images(token,user_id,filename,content_type,data) VALUES(?,?,?,?,?)",(token,u['id'],name[:200],ct,data)); c.commit()
+    finally: c.close()
+    base=os.getenv('PUBLIC_BASE_URL','').strip().rstrip('/') or str(request.base_url).rstrip('/')
+    if base.startswith('http://') and 'localhost' not in base and '127.0.0.1' not in base: base='https://'+base[7:]
+    return {'ok':True,'url':f'{base}/api/email-images/{token}'}
+
+@app.get('/api/email-images/{token}')
+def email_image_get(token:str):
+    # Public on purpose: the recipient's mail app loads the picture from this address.
+    if not re.fullmatch(r'[A-Za-z0-9_-]{10,60}',token): raise HTTPException(404,'Not found')
+    c=db()
+    try:
+        _ensure_email_tables(c)
+        r=c.execute("SELECT content_type,data FROM email_images WHERE token=?",(token,)).fetchone()
+    finally: c.close()
+    if not r: raise HTTPException(404,'Not found')
+    return Response(content=bytes(r['data']),media_type=r['content_type'],headers={'Cache-Control':'public, max-age=31536000, immutable'})
+
+_email_jobs={}
+
+def _run_email_job(job,todo,tpl,subject_override,user_id):
+    c=db()
+    try:
+        for i,cand in todo:
+            status='FAILED'; detail=''; mid=''
+            subj=_email_fill(subject_override or tpl['subject'],cand,False)[:250]
+            try:
+                mid=_brevo_send(cand['email'],cand['name'],subj,_email_wrap(_email_fill(tpl['body_html'],cand,True)))
+                status='SENT'
+            except Exception as exc:
+                detail=str(exc)[:600]
+            try:
+                c.execute("INSERT INTO email_logs(user_id,candidate_name,email,subject,template_name,status,detail,provider_message_id) VALUES(?,?,?,?,?,?,?,?)",(user_id,cand['name'],cand['email'],subj,tpl['name'],status,detail,mid)); c.commit()
+            except Exception:
+                try: c.rollback()
+                except Exception: pass
+            job['done']+=1
+            if status=='SENT': job['sent']+=1
+            else:
+                job['failed']+=1
+                if len(job['errors'])<5: job['errors'].append(f"{cand['email']}: {detail}")
+            time.sleep(0.12)
+    finally:
+        job['finished']=True
+        try: c.close()
+        except Exception: pass
+
+@app.post('/api/csv/send-email')
+def send_csv_email(x:EmailSendIn,u=Depends(current_user)):
+    item=_csv_uploads.get(x.upload_id)
+    if not item or item['user_id']!=u['id']: raise HTTPException(404,'CSV upload expired. Please upload it again.')
+    if not x.candidate_ids: raise HTTPException(400,'Select at least one CSV row.')
+    if not x.confirm_opt_in: raise HTTPException(400,'Confirm that every selected contact agreed to receive emails from you.')
+    if not os.getenv('BREVO_API_KEY','').strip() or not os.getenv('BREVO_SENDER_EMAIL','').strip():
+        raise HTTPException(503,'Email is not configured. Set BREVO_API_KEY and BREVO_SENDER_EMAIL in the backend environment variables.')
+    rows=item.get('candidates') or [_csv_candidate(r) for r in item['rows']]
+    wanted=set(x.candidate_ids)
+    c=db()
+    try:
+        _ensure_email_tables(c)
+        tpl=c.execute("SELECT * FROM email_templates WHERE id=? AND user_id=?",(x.template_id,u['id'])).fetchone()
+        if not tpl: raise HTTPException(404,'Email template not found')
+        tpl=dict(tpl)
+        from datetime import datetime, timedelta, timezone
+        cut=(datetime.now(timezone.utc)-timedelta(days=RESEND_BLOCK_DAYS)).strftime('%Y-%m-%d %H:%M:%S')
+        recent={str(r['email'] or '').lower() for r in c.execute("SELECT email FROM email_logs WHERE created_at>=? AND status='SENT'",(cut,)).fetchall()}
+        todo=[]; seen=set(); invalid=0; dup=0; recent_n=0
+        for i,cand in enumerate(rows):
+            if str(i) not in wanted: continue
+            em=cand.get('email') or ''
+            if not em: invalid+=1; continue
+            if em in seen: dup+=1; continue
+            seen.add(em)
+            if em in recent: recent_n+=1; continue
+            todo.append((i,cand))
+        if not todo: raise HTTPException(400,f'Nothing to send: {invalid} without a valid email, {dup} duplicate, {recent_n} already emailed in the last {RESEND_BLOCK_DAYS} days.')
+        if u['role']!='admin':
+            lim=int(get_setting('max_emails_per_user_per_day','300') or 300)
+            used=c.execute("SELECT COUNT(*) n FROM email_logs WHERE user_id=? AND created_at>=?",(u['id'],(datetime.now(timezone.utc)-timedelta(hours=24)).strftime('%Y-%m-%d %H:%M:%S'))).fetchone()['n']
+            if len(todo)>max(0,lim-used): raise HTTPException(429,f'Daily email limit reached. You can send {max(0,lim-used)} more email(s) in 24 hours.')
+    finally: c.close()
+    job_id=secrets.token_urlsafe(10)
+    job={'user_id':u['id'],'total':len(todo),'done':0,'sent':0,'failed':0,'skipped_invalid':invalid,'skipped_duplicate':dup,'skipped_recent':recent_n,'errors':[],'finished':False,'created':time.time()}
+    _email_jobs[job_id]=job
+    for k in list(_email_jobs):
+        if time.time()-_email_jobs[k]['created']>7200: _email_jobs.pop(k,None)
+    threading.Thread(target=_run_email_job,args=(job,todo,tpl,x.subject.strip(),u['id']),daemon=True).start()
+    return {'ok':True,'job_id':job_id,**{k:v for k,v in job.items() if k not in ('user_id','created')}}
+
+@app.get('/api/email-jobs/{job_id}')
+def email_job_status(job_id:str,u=Depends(current_user)):
+    job=_email_jobs.get(job_id)
+    if not job or job['user_id']!=u['id']: raise HTTPException(404,'Email job not found')
+    return {k:v for k,v in job.items() if k not in ('user_id','created')}
+
+@app.get('/api/email-history')
+def email_history(u=Depends(current_user)):
+    c=db()
+    try:
+        _ensure_email_tables(c)
+        if u['role']=='admin':
+            rows=c.execute("SELECT l.id,l.candidate_name,l.email,l.subject,l.template_name,l.status,l.detail,l.created_at,us.username FROM email_logs l LEFT JOIN users us ON us.id=l.user_id ORDER BY l.id DESC LIMIT 500").fetchall()
+        else:
+            rows=c.execute("SELECT l.id,l.candidate_name,l.email,l.subject,l.template_name,l.status,l.detail,l.created_at,? AS username FROM email_logs l WHERE l.user_id=? ORDER BY l.id DESC LIMIT 500",(u['username'],u['id'])).fetchall()
+        return [dict(r) for r in rows]
     finally: c.close()
 
 @app.get('/api/admin/internal-notes')

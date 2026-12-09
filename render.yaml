@@ -31,6 +31,12 @@ services:
         sync: false
       - key: DOUBLETICK_SENDER_NUMBER
         sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: BREVO_SENDER_EMAIL
+        sync: false
+      - key: BREVO_SENDER_NAME
+        value: Space Consultant
       - key: WHATSAPP_TEMPLATE_LANGUAGE
         value: en
       - key: WHATSAPP_TEMPLATE_VARIABLES

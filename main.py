@@ -891,7 +891,6 @@ async def upload_candidate_csv(file: UploadFile=File(...), u=Depends(current_use
         rows=list(reader)
     except Exception as exc: raise HTTPException(400,'Could not read CSV: '+str(exc))
     if not headers or not rows: raise HTTPException(400,'CSV has no header or candidate records.')
-    if len(rows)>2000: raise HTTPException(400,'Maximum 2,000 rows per CSV upload.')
     upload_id=secrets.token_urlsafe(18)
     with _csv_upload_lock:
         _csv_uploads[upload_id]={'user_id':u['id'],'rows':rows,'created':time.time()}
@@ -942,6 +941,7 @@ def send_candidate_csv(x:CsvSendIn,u=Depends(current_user)):
     from matcher import send_doubletick_candidate_message
     rows=item.get('candidates') or [_csv_candidate(r) for r in item['rows']]
     wanted=set(x.candidate_ids); chosen=[]; invalid=[]
+    if len(wanted)>2000: raise HTTPException(400,'WhatsApp: at most 2,000 selected contacts per send. Select fewer rows (email has no such limit).')
     for i,cand in enumerate(rows):
         digits=re.sub(r'\D','',cand['phone'])
         if str(i) in wanted:

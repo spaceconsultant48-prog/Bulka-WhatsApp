@@ -727,6 +727,7 @@ def _auto_import_loop():
 def startup():
     threading.Thread(target=_status_sync_loop,daemon=True).start()
     threading.Thread(target=_auto_import_loop,daemon=True).start()
+    threading.Thread(target=_email_inbox_loop,daemon=True).start()
     cleanup_old_chats()
     # ADMIN_USERNAME / ADMIN_PASSWORD are the authoritative bootstrap credentials.
     # Existing HR users, templates, settings, logs and chats are never deleted.
@@ -2107,10 +2108,12 @@ def _ensure_email_tables(c):
     if DATABASE_URL:
         c.execute("CREATE TABLE IF NOT EXISTS email_templates(id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, name TEXT NOT NULL, subject TEXT NOT NULL, body_html TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
         c.execute("CREATE TABLE IF NOT EXISTS email_images(token TEXT PRIMARY KEY, user_id BIGINT, filename TEXT, content_type TEXT, data BYTEA, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+        c.execute("CREATE TABLE IF NOT EXISTS email_inbox(id BIGSERIAL PRIMARY KEY, message_id TEXT UNIQUE, from_email TEXT, from_name TEXT, subject TEXT, body_text TEXT, received_at TEXT, user_id BIGINT, is_read INTEGER DEFAULT 0, admin_read INTEGER DEFAULT 0)")
         c.execute("CREATE TABLE IF NOT EXISTS email_logs(id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, candidate_name TEXT, email TEXT, subject TEXT, template_name TEXT, status TEXT, detail TEXT, provider_message_id TEXT DEFAULT '', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
     else:
         c.execute("CREATE TABLE IF NOT EXISTS email_templates(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, name TEXT NOT NULL, subject TEXT NOT NULL, body_html TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         c.execute("CREATE TABLE IF NOT EXISTS email_images(token TEXT PRIMARY KEY, user_id INTEGER, filename TEXT, content_type TEXT, data BLOB, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        c.execute("CREATE TABLE IF NOT EXISTS email_inbox(id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT UNIQUE, from_email TEXT, from_name TEXT, subject TEXT, body_text TEXT, received_at TEXT, user_id INTEGER, is_read INTEGER DEFAULT 0, admin_read INTEGER DEFAULT 0)")
         c.execute("CREATE TABLE IF NOT EXISTS email_logs(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, candidate_name TEXT, email TEXT, subject TEXT, template_name TEXT, status TEXT, detail TEXT, provider_message_id TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     c.commit()
 
@@ -2277,7 +2280,7 @@ def send_csv_email(x:EmailSendIn,u=Depends(current_user)):
         tpl=dict(tpl)
         from datetime import datetime, timedelta, timezone
         cut=(datetime.now(timezone.utc)-timedelta(days=RESEND_BLOCK_DAYS)).strftime('%Y-%m-%d %H:%M:%S')
-        recent={str(r['email'] or '').lower() for r in c.execute("SELECT email FROM email_logs WHERE created_at>=? AND status='SENT'",(cut,)).fetchall()}
+        recent={str(r['email'] or '').lower() for r in c.execute("SELECT email FROM email_logs WHERE created_at>=? AND status='SENT' AND COALESCE(template_name,'')<>'Reply'",(cut,)).fetchall()}
         todo=[]; seen=set(); invalid=0; dup=0; recent_n=0
         for i,cand in enumerate(rows):
             if str(i) not in wanted: continue
@@ -2288,10 +2291,6 @@ def send_csv_email(x:EmailSendIn,u=Depends(current_user)):
             if em in recent: recent_n+=1; continue
             todo.append((i,cand))
         if not todo: raise HTTPException(400,f'Nothing to send: {invalid} without a valid email, {dup} duplicate, {recent_n} already emailed in the last {RESEND_BLOCK_DAYS} days.')
-        if u['role']!='admin':
-            lim=int(get_setting('max_emails_per_user_per_day','300') or 300)
-            used=c.execute("SELECT COUNT(*) n FROM email_logs WHERE user_id=? AND created_at>=?",(u['id'],(datetime.now(timezone.utc)-timedelta(hours=24)).strftime('%Y-%m-%d %H:%M:%S'))).fetchone()['n']
-            if len(todo)>max(0,lim-used): raise HTTPException(429,f'Daily email limit reached. You can send {max(0,lim-used)} more email(s) in 24 hours.')
     finally: c.close()
     job_id=secrets.token_urlsafe(10)
     job={'user_id':u['id'],'total':len(todo),'done':0,'sent':0,'failed':0,'skipped_invalid':invalid,'skipped_duplicate':dup,'skipped_recent':recent_n,'errors':[],'finished':False,'created':time.time()}
@@ -2317,6 +2316,182 @@ def email_history(u=Depends(current_user)):
         else:
             rows=c.execute("SELECT l.id,l.candidate_name,l.email,l.subject,l.template_name,l.status,l.detail,l.created_at,? AS username FROM email_logs l WHERE l.user_id=? ORDER BY l.id DESC LIMIT 500",(u['username'],u['id'])).fetchall()
         return [dict(r) for r in rows]
+    finally: c.close()
+
+# ---- Email inbox: replies to bulk mails (read from the Reply-To mailbox over IMAP) ----
+_inbox_lock=threading.Lock()
+_inbox_state={'last_run':0,'last_error':'','last_new':0}
+_inbox_throttle={'t':0}
+class InboxReplyIn(BaseModel): email:str; subject:str=''; body:str=Field(min_length=1,max_length=20000)
+class InboxReadIn(BaseModel): email:str
+
+def _inbox_configured():
+    return bool(os.getenv('EMAIL_IMAP_USER','').strip() and os.getenv('EMAIL_IMAP_PASSWORD','').strip())
+
+def _mime_text(v):
+    from email.header import decode_header, make_header
+    try: return str(make_header(decode_header(str(v or ''))))
+    except Exception: return str(v or '')
+
+def _mime_body(msg):
+    import html as _h
+    text=''; html=''
+    for part in (msg.walk() if msg.is_multipart() else [msg]):
+        ct=part.get_content_type()
+        if 'attachment' in str(part.get('Content-Disposition') or '').lower(): continue
+        if ct not in ('text/plain','text/html'): continue
+        try: t=(part.get_payload(decode=True) or b'').decode(part.get_content_charset() or 'utf-8',errors='replace')
+        except Exception: continue
+        if ct=='text/plain' and not text: text=t
+        elif ct=='text/html' and not html: html=t
+    if not text and html:
+        t=re.sub(r'(?is)<(script|style)\b.*?</\1>','',html); t=re.sub(r'(?i)<br\s*/?>|</p>|</div>|</tr>','\n',t); text=_h.unescape(re.sub(r'<[^>]+>','',t))
+    out=[]
+    for ln in text.replace('\r','').split('\n'):
+        if re.match(r'^\s*On .{8,250}wrote:\s*$',ln) or ln.startswith('-----Original Message') or re.match(r'^\s*(From|Sent):\s.+@',ln): break
+        if ln.lstrip().startswith('>'): continue
+        out.append(ln)
+    return re.sub(r'\n{3,}','\n\n','\n'.join(out)).strip()[:20000]
+
+def sync_email_inbox(max_new=80):
+    """Pull replies to our bulk emails from the IMAP mailbox that BREVO_REPLY_TO points to."""
+    import imaplib, email as _email
+    from email.utils import parseaddr, parsedate_to_datetime
+    from datetime import datetime, timedelta, timezone
+    if not _inbox_configured(): return {'configured':False}
+    if not _inbox_lock.acquire(blocking=False): return {'configured':True,'busy':True}
+    new=0; M=None; c=None
+    try:
+        host=os.getenv('EMAIL_IMAP_HOST','imap.gmail.com').strip(); me=os.getenv('EMAIL_IMAP_USER','').strip().lower()
+        M=imaplib.IMAP4_SSL(host,993,timeout=40); M.login(os.getenv('EMAIL_IMAP_USER','').strip(),os.getenv('EMAIL_IMAP_PASSWORD','').strip()); M.select('INBOX',readonly=True)
+        since=(datetime.now(timezone.utc)-timedelta(days=CHAT_RETENTION_DAYS)).strftime('%d-%b-%Y')
+        typ,data=M.search(None,'SINCE',since)
+        nums=(data[0] or b'').split()[-500:]
+        c=db(); _ensure_email_tables(c)
+        known={r['message_id'] for r in c.execute("SELECT message_id FROM email_inbox").fetchall()}
+        owners={}
+        for r in c.execute("SELECT email,user_id FROM email_logs WHERE status='SENT' ORDER BY id ASC").fetchall(): owners[str(r['email'] or '').lower()]=r['user_id']
+        take_all=os.getenv('EMAIL_INBOX_ALL','').strip()=='1'
+        todo=[]
+        if nums:
+            typ,hd=M.fetch(b','.join(nums).decode(),'(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM)])')
+            for it in hd or []:
+                if not isinstance(it,tuple): continue
+                num=it[0].split()[0]; h=_email.message_from_bytes(it[1]); mid=str(h.get('Message-ID') or '').strip()
+                nm,addr=parseaddr(_mime_text(h.get('From'))); addr=addr.lower()
+                if not mid or mid in known or not addr or addr==me: continue
+                if addr not in owners and not take_all: continue
+                todo.append(num)
+        for num in todo[::-1][:max_new]:
+            typ,full=M.fetch(num,'(BODY.PEEK[])')
+            raw=next((x[1] for x in full if isinstance(x,tuple)),None)
+            if not raw: continue
+            msg=_email.message_from_bytes(raw)
+            mid=str(msg.get('Message-ID') or '').strip(); nm,addr=parseaddr(_mime_text(msg.get('From'))); addr=addr.lower()
+            try: when=parsedate_to_datetime(msg.get('Date')).astimezone(timezone.utc)
+            except Exception: when=datetime.now(timezone.utc)
+            c.execute("INSERT INTO email_inbox(message_id,from_email,from_name,subject,body_text,received_at,user_id) VALUES(?,?,?,?,?,?,?)",
+                      (mid,addr,_mime_text(nm)[:200],_mime_text(msg.get('Subject'))[:300],_mime_body(msg),when.strftime('%Y-%m-%d %H:%M:%S'),owners.get(addr)))
+            c.commit(); new+=1
+        c.execute("DELETE FROM email_inbox WHERE received_at<?",((datetime.now(timezone.utc)-timedelta(days=CHAT_RETENTION_DAYS)).strftime('%Y-%m-%d %H:%M:%S'),)); c.commit()
+        _inbox_state.update({'last_run':time.time(),'last_error':'','last_new':new})
+        return {'configured':True,'new':new}
+    except Exception as exc:
+        _inbox_state.update({'last_run':time.time(),'last_error':str(exc)[:300]})
+        return {'configured':True,'error':str(exc)[:300]}
+    finally:
+        try:
+            if M: M.logout()
+        except Exception: pass
+        try:
+            if c: c.close()
+        except Exception: pass
+        _inbox_lock.release()
+
+def _email_inbox_loop():
+    from datetime import datetime, timedelta, timezone
+    time.sleep(120)
+    while True:
+        try:
+            hour=(datetime.now(timezone.utc)+timedelta(hours=5,minutes=30)).hour
+            if 7<=hour<23 and _inbox_configured(): sync_email_inbox()
+        except Exception: pass
+        time.sleep(600)
+
+def _inbox_user_filter(u):
+    return ("1=1",()) if u['role']=='admin' else ("user_id=?",(u['id'],))
+
+@app.post('/api/email-inbox/sync')
+def email_inbox_sync(u=Depends(current_user)):
+    if not _inbox_configured(): return {'ok':True,'configured':False}
+    if time.time()-_inbox_throttle['t']<20: return {'ok':True,'configured':True,'throttled':True,'last_error':_inbox_state['last_error']}
+    _inbox_throttle['t']=time.time()
+    r=sync_email_inbox()
+    return {'ok':True,**r,'last_error':_inbox_state['last_error']}
+
+@app.get('/api/email-inbox')
+def email_inbox_list(u=Depends(current_user)):
+    c=db()
+    try:
+        _ensure_email_tables(c); w,p=_inbox_user_filter(u)
+        rows=c.execute(f"SELECT id,from_email,from_name,subject,body_text,received_at,user_id,is_read,admin_read FROM email_inbox WHERE {w} ORDER BY received_at DESC LIMIT 1500",p).fetchall()
+        names={r['id']:r['username'] for r in c.execute("SELECT id,username FROM users").fetchall()}
+        out={}
+        for r in rows:
+            k=r['from_email']; g=out.get(k)
+            unread=(int(r['admin_read'] or 0)==0) if u['role']=='admin' else (int(r['is_read'] or 0)==0)
+            if not g:
+                out[k]=g={'email':k,'name':r['from_name'] or '','subject':r['subject'] or '','snippet':(r['body_text'] or '')[:140],'last_at':r['received_at'],'unread':0,'count':0,'owner':names.get(r['user_id'],'') if u['role']=='admin' and r['user_id'] else ''}
+            g['count']+=1; g['unread']+=1 if unread else 0
+            if not g['name'] and r['from_name']: g['name']=r['from_name']
+        return {'configured':_inbox_configured(),'last_error':_inbox_state['last_error'],'conversations':sorted(out.values(),key=lambda x:x['last_at'],reverse=True)}
+    finally: c.close()
+
+@app.get('/api/email-inbox/thread')
+def email_inbox_thread(email:str,u=Depends(current_user)):
+    em=email.strip().lower()
+    c=db()
+    try:
+        _ensure_email_tables(c); w,p=_inbox_user_filter(u)
+        inbound=c.execute(f"SELECT id,from_name,subject,body_text,received_at FROM email_inbox WHERE from_email=? AND {w} ORDER BY received_at ASC",(em,)+p).fetchall()
+        if not inbound and u['role']!='admin': raise HTTPException(404,'Conversation not found')
+        wo=("1=1",()) if u['role']=='admin' else ("user_id=?",(u['id'],))
+        outbound=c.execute(f"SELECT subject,template_name,status,detail,created_at FROM email_logs WHERE LOWER(email)=? AND {wo[0]} ORDER BY id ASC",(em,)+wo[1]).fetchall()
+        items=[{'direction':'IN','subject':r['subject'] or '','content':r['body_text'] or '','at':str(r['received_at'])[:19].replace('T',' '),'name':r['from_name'] or ''} for r in inbound]
+        for r in outbound:
+            is_reply=(r['template_name']=='Reply')
+            items.append({'direction':'OUT','subject':r['subject'] or '','content':(r['detail'] if is_reply and r['status']=='SENT' else ('Bulk email · '+str(r['template_name'] or ''))),'at':str(r['created_at'])[:19].replace('T',' '),'status':r['status']})
+        items.sort(key=lambda x:x['at'])
+        return items
+    finally: c.close()
+
+@app.post('/api/email-inbox/read')
+def email_inbox_read(x:InboxReadIn,u=Depends(current_user)):
+    c=db()
+    try:
+        _ensure_email_tables(c); w,p=_inbox_user_filter(u)
+        col='admin_read' if u['role']=='admin' else 'is_read'
+        c.execute(f"UPDATE email_inbox SET {col}=1 WHERE from_email=? AND {w}",(x.email.strip().lower(),)+p); c.commit(); return {'ok':True}
+    finally: c.close()
+
+@app.post('/api/email-inbox/reply')
+def email_inbox_reply(x:InboxReplyIn,u=Depends(current_user)):
+    import html as _h
+    em=x.email.strip().lower()
+    if not EMAIL_RE.match(em): raise HTTPException(400,'Invalid email address.')
+    c=db()
+    try:
+        _ensure_email_tables(c); w,p=_inbox_user_filter(u)
+        last=c.execute(f"SELECT subject,from_name FROM email_inbox WHERE from_email=? AND {w} ORDER BY received_at DESC LIMIT 1",(em,)+p).fetchone()
+        if not last: raise HTTPException(404,'Conversation not found')
+        subj=(x.subject.strip() or ('Re: '+re.sub(r'^(re:\s*)+','',str(last['subject'] or ''),flags=re.I)))[:250]
+        html='<html><body style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.55;color:#222">'+_h.escape(x.body).replace('\n','<br>')+'</body></html>'
+        status='SENT'; detail=x.body.strip()[:4000]; mid=''
+        try: mid=_brevo_send(em,last['from_name'] or '',subj,html)
+        except Exception as exc: status='FAILED'; detail=str(exc)[:600]
+        c.execute("INSERT INTO email_logs(user_id,candidate_name,email,subject,template_name,status,detail,provider_message_id) VALUES(?,?,?,?,?,?,?,?)",(u['id'],last['from_name'] or '',em,subj,'Reply',status,detail,mid)); c.commit()
+        if status!='SENT': raise HTTPException(502,detail)
+        return {'ok':True}
     finally: c.close()
 
 @app.get('/api/admin/internal-notes')

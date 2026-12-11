@@ -2237,8 +2237,12 @@ _email_jobs={}
 
 def _run_email_job(job,todo,tpl,subject_override,user_id):
     c=db()
+    streak=0
     try:
         for i,cand in todo:
+            if streak>=5:
+                job['aborted']='Stopped after 5 failures in a row ('+(job['errors'][-1] if job['errors'] else 'Brevo error')+'). Fix the problem, then send the same CSV again - emails that failed are not counted as sent.'
+                break
             status='FAILED'; detail=''; mid=''
             subj=_email_fill(subject_override or tpl['subject'],cand,False)[:250]
             try:
@@ -2252,6 +2256,7 @@ def _run_email_job(job,todo,tpl,subject_override,user_id):
                 try: c.rollback()
                 except Exception: pass
             job['done']+=1
+            streak=0 if status=='SENT' else streak+1
             if status=='SENT': job['sent']+=1
             else:
                 job['failed']+=1
